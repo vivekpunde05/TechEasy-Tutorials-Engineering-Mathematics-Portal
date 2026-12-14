@@ -25,7 +25,10 @@
             <div class="form-group">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
                     <label for="password" style="margin-bottom:0;">Password</label>
-                    <a href="{{ url_for('auth.student_forgot_password') }}" style="font-size:0.85rem; font-weight:600;">Forgot Password?</a>
+                    <div style="display:flex;gap:12px;">
+                        <a href="{{ url_for('auth.forgot_email') }}" style="font-size:0.85rem;font-weight:600;">Forgot Email?</a>
+                        <a href="{{ url_for('auth.student_forgot_password') }}" style="font-size:0.85rem;font-weight:600;">Forgot Password?</a>
+                    </div>
                 </div>
                 <div class="password-wrapper">
                     <input type="password" id="password" name="password" class="form-control" placeholder="••••••••" required>

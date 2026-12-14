@@ -431,6 +431,126 @@ class EngineeringMathsTestCase(unittest.TestCase):
         self.assertIn(b"togglePasswordVisibility('password'", res_reg.data)
         self.assertIn(b"togglePasswordVisibility('confirm_password'", res_reg.data)
 
+    def test_secure_password_recovery_routes(self):
+        """Test student/admin recovery pages and an expiring signed reset link."""
+        res_student = self.client.get('/student/forgot-password')
+        self.assertEqual(res_student.status_code, 200)
+        self.assertIn(b'Send Secure Reset Link', res_student.data)
+
+        res_admin = self.client.get('/admin/forgot-password')
+        self.assertEqual(res_admin.status_code, 200)
+        self.assertIn(b'Registered Admin Email', res_admin.data)
+
+        res_email = self.client.post(
+            '/forgot-email',
+            data={'mobile': '9876543210'}
+        )
+        self.assertEqual(res_email.status_code, 200)
+
+        from itsdangerous import URLSafeTimedSerializer
+        user = query_db(
+            "SELECT id, email, role FROM users WHERE role = 'student' LIMIT 1",
+            one=True
+        )
+        if user is None:
+            from werkzeug.security import generate_password_hash
+            execute_db(
+                "INSERT INTO users (name, email, mobile, password, role, course_type) "
+                "VALUES (?, ?, ?, ?, 'student', 'Degree')",
+                (
+                    'Recovery Test Student',
+                    'recovery-test@example.com',
+                    '9876543211',
+                    generate_password_hash('password123')
+                )
+            )
+            user = query_db(
+                "SELECT id, email, role FROM users WHERE email = 'recovery-test@example.com'",
+                one=True
+            )
+        token = URLSafeTimedSerializer(
+            self.app.config['SECRET_KEY'],
+            salt='password-reset'
+        ).dumps({
+            'user_id': user['id'],
+            'email': user['email'],
+            'role': 'student'
+        })
+
+        res_reset = self.client.get(f'/reset-password/{token}')
+        self.assertEqual(res_reset.status_code, 200)
+        self.assertIn(b'Save New Password', res_reset.data)
+
+    def test_change_password_requires_correct_old_password(self):
+        """Test logged-in students and admins must enter the correct current password."""
+        from werkzeug.security import generate_password_hash, check_password_hash
+
+        ts = int(time.time() * 1000)
+        student_email = f'change_password_{ts}@example.com'
+        student_mobile = f'9{(ts % 1000000000):09d}'
+        execute_db(
+            "INSERT INTO users (name, email, mobile, password, role, course_type) "
+            "VALUES (?, ?, ?, ?, 'student', 'Degree')",
+            (
+                'Change Password Student',
+                student_email,
+                student_mobile,
+                generate_password_hash('student-old')
+            )
+        )
+        student = query_db(
+            "SELECT id FROM users WHERE email = ?",
+            (student_email,),
+            one=True
+        )
+
+        self.client.post('/student/login', data={
+            'email': student_email,
+            'password': 'student-old'
+        })
+        res_wrong = self.client.post('/student/change-password', data={
+            'old_password': 'wrong-password',
+            'new_password': 'student-new',
+            'confirm_password': 'student-new'
+        })
+        self.assertIn(b'The current password is incorrect', res_wrong.data)
+
+        res_change = self.client.post('/student/change-password', data={
+            'old_password': 'student-old',
+            'new_password': 'student-new',
+            'confirm_password': 'student-new'
+        }, follow_redirects=True)
+        self.assertEqual(res_change.status_code, 200)
+        changed_student = query_db(
+            "SELECT password FROM users WHERE id = ?",
+            (student['id'],),
+            one=True
+        )
+        self.assertTrue(check_password_hash(changed_student['password'], 'student-new'))
+
+        self.client.get('/logout')
+        self.client.post('/admin/login', data={
+            'email': 'admin@techeasy.com',
+            'password': 'admin123'
+        })
+
+        res_admin_change = self.client.post('/admin/change-password', data={
+            'old_password': 'admin123',
+            'new_password': 'admin-new',
+            'confirm_password': 'admin-new'
+        }, follow_redirects=True)
+        self.assertEqual(res_admin_change.status_code, 200)
+        admin = query_db(
+            "SELECT password FROM users WHERE email = 'admin@techeasy.com'",
+            one=True
+        )
+        self.assertTrue(check_password_hash(admin['password'], 'admin-new'))
+
+        execute_db(
+            "UPDATE users SET password = ? WHERE email = 'admin@techeasy.com'",
+            (generate_password_hash('admin123'),)
+        )
+
     def test_student_mock_tests_isolation(self):
         """Test student mock tests page strictly isolates Degree tests/subjects from Diploma tests/subjects."""
         # 1. Degree Student

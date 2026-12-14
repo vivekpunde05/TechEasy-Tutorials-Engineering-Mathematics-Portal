@@ -1,9 +1,46 @@
 import re
+import smtplib
+from email.message import EmailMessage
 from functools import wraps
 from flask import render_template, request, redirect, url_for, session, flash
 from werkzeug.security import generate_password_hash, check_password_hash
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from routes import auth_bp
 from database import query_db, execute_db
+from config import Config
+
+
+def _reset_serializer():
+    return URLSafeTimedSerializer(Config.SECRET_KEY, salt='password-reset')
+
+
+def _send_reset_email(user_email, reset_url, role):
+    smtp_host = Config.SMTP_HOST
+    smtp_port = Config.SMTP_PORT
+    smtp_user = Config.SMTP_USER
+    smtp_password = Config.SMTP_PASSWORD
+
+    if not smtp_host or not smtp_user:
+        # In production this should be configured. Never include a reset URL in
+        # the response: doing so would expose account-reset capability.
+        return False
+
+    message = EmailMessage()
+    message['Subject'] = 'TechEasy Tutorials password reset'
+    message['From'] = Config.SMTP_FROM or smtp_user
+    message['To'] = user_email
+    message.set_content(
+        f"A password reset was requested for your {role} account.\n\n"
+        f"Reset your password within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, ignore this email."
+    )
+
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as smtp:
+        if Config.SMTP_USE_TLS:
+            smtp.starttls()
+        smtp.login(smtp_user, smtp_password)
+        smtp.send_message(message)
+    return True
 
 def student_required(f):
     @wraps(f)
@@ -118,59 +155,160 @@ def student_register():
 def student_forgot_password():
     error = None
     success = None
-    verified = False
-    reset_user_id = session.get('reset_student_id')
 
     if request.method == 'POST':
-        action = request.form.get('action')
+        email = request.form.get('email', '').strip().lower()
+        if not email:
+            error = "Please enter your registered email."
+        else:
+            user = query_db(
+                "SELECT id, email, role FROM users WHERE email = ? AND role = 'student'",
+                (email,),
+                one=True
+            )
+            # Do not reveal whether an account exists.
+            if user:
+                token = _reset_serializer().dumps({
+                    'user_id': user['id'],
+                    'email': user['email'],
+                    'role': 'student'
+                })
+                reset_url = url_for('auth.reset_password', token=token, _external=True)
+                try:
+                    _send_reset_email(user['email'], reset_url, 'student')
+                except Exception:
+                    # Do not expose SMTP or account information to the browser.
+                    pass
 
-        if action == 'verify':
-            email = request.form.get('email', '').strip()
-            mobile = request.form.get('mobile', '').strip()
+            success = "If an account matches this email, reset instructions will be sent shortly."
 
-            if not email or not mobile:
-                error = "Please enter your email and mobile number."
-            elif not re.match(r'^[0-9]{10}$', mobile):
-                error = "Please enter a valid 10-digit mobile number."
+    return render_template(
+        'auth/forgot_password.html',
+        error=error,
+        success=success,
+        role='student'
+    )
+
+
+@auth_bp.route('/admin/forgot-password', methods=['GET', 'POST'])
+def admin_forgot_password():
+    error = None
+    success = None
+
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        if not email:
+            error = "Please enter your registered admin email."
+        else:
+            user = query_db(
+                "SELECT id, email, role FROM users WHERE email = ? AND role = 'admin'",
+                (email,),
+                one=True
+            )
+            if user:
+                token = _reset_serializer().dumps({
+                    'user_id': user['id'],
+                    'email': user['email'],
+                    'role': 'admin'
+                })
+                reset_url = url_for('auth.reset_password', token=token, _external=True)
+                try:
+                    _send_reset_email(user['email'], reset_url, 'admin')
+                except Exception:
+                    pass
+
+            success = "If an admin account matches this email, reset instructions will be sent shortly."
+
+    return render_template(
+        'auth/forgot_password.html',
+        error=error,
+        success=success,
+        role='admin'
+    )
+
+
+@auth_bp.route('/reset-password/<token>', methods=['GET', 'POST'])
+def reset_password(token):
+    error = None
+    try:
+        payload = _reset_serializer().loads(token, max_age=30 * 60)
+        user_id = payload.get('user_id')
+        email = payload.get('email')
+        role = payload.get('role')
+        if role not in ('student', 'admin'):
+            raise BadSignature('Invalid role')
+
+        user = query_db(
+            "SELECT id, email, role FROM users WHERE id = ? AND email = ? AND role = ?",
+            (user_id, email, role),
+            one=True
+        )
+        if not user:
+            raise BadSignature('Account no longer exists')
+    except SignatureExpired:
+        flash("This password reset link has expired. Please request a new one.", "warning")
+        return redirect(url_for('auth.student_forgot_password'))
+    except BadSignature:
+        flash("This password reset link is invalid or has already been replaced.", "danger")
+        return redirect(url_for('auth.student_login'))
+
+    if request.method == 'POST':
+        new_password = request.form.get('new_password', '')
+        confirm_password = request.form.get('confirm_password', '')
+
+        if len(new_password) < 6:
+            error = "Password must be at least 6 characters long."
+        elif new_password != confirm_password:
+            error = "Passwords do not match."
+        else:
+            hashed_pw = generate_password_hash(new_password)
+            execute_db("UPDATE users SET password = ? WHERE id = ?", (hashed_pw, user_id))
+            flash("Password has been successfully reset! You can now log in.", "success")
+            if role == 'admin':
+                return redirect(url_for('auth.admin_login'))
+            return redirect(url_for('auth.student_login'))
+
+    return render_template(
+        'auth/forgot_password.html',
+        error=error,
+        success=None,
+        verified=True,
+        role=role
+    )
+
+
+@auth_bp.route('/forgot-email', methods=['GET', 'POST'])
+@auth_bp.route('/student/forgot-email', methods=['GET', 'POST'])
+def forgot_email():
+    error = None
+    success = None
+
+    if request.method == 'POST':
+        mobile = request.form.get('mobile', '').strip()
+        if not re.match(r'^[0-9]{10}$', mobile):
+            error = "Please enter a valid 10-digit mobile number."
+        else:
+            user = query_db(
+                "SELECT email FROM users WHERE mobile = ? AND role = 'student'",
+                (mobile,),
+                one=True
+            )
+            if user:
+                email = user['email']
+                local, domain = email.rsplit('@', 1)
+                visible = local[:2] if len(local) > 2 else local[:1]
+                masked = f"{visible}{'*' * max(3, len(local) - len(visible))}@{domain}"
+                success = f"Your registered email is: {masked}"
             else:
-                user = query_db("""
-                    SELECT id FROM users 
-                    WHERE email = ? AND mobile = ? AND role = 'student'
-                """, (email, mobile), one=True)
-                if user:
-                    session['reset_student_id'] = user['id']
-                    verified = True
-                    success = "Account verified! Please enter your new password below."
-                else:
-                    error = "Email and mobile number do not match our records."
+                success = "If a student account matches this mobile number, its masked email will be shown."
 
-        elif action == 'reset':
-            if not reset_user_id:
-                error = "Session expired. Please verify your account again."
-            else:
-                new_password = request.form.get('new_password', '')
-                confirm_password = request.form.get('confirm_password', '')
-
-                if not new_password or not confirm_password:
-                    error = "Please enter both password fields."
-                    verified = True
-                elif new_password != confirm_password:
-                    error = "Passwords do not match."
-                    verified = True
-                elif len(new_password) < 6:
-                    error = "Password must be at least 6 characters long."
-                    verified = True
-                else:
-                    hashed_pw = generate_password_hash(new_password)
-                    execute_db("UPDATE users SET password = ? WHERE id = ?", (hashed_pw, reset_user_id))
-                    session.pop('reset_student_id', None)
-                    flash("Password has been successfully reset! You can now log in.", "success")
-                    return redirect(url_for('auth.student_login'))
-
-    if reset_user_id:
-        verified = True
-
-    return render_template('auth/forgot_password.html', error=error, success=success, verified=verified)
+    return render_template(
+        'auth/forgot_password.html',
+        error=error,
+        success=success,
+        recover_email=True,
+        role='student'
+    )
 
 # ==================== ADMIN AUTH ====================
 
@@ -221,3 +359,91 @@ def admin_logout():
     session.pop('admin_email', None)
     flash("Admin logged out.", "info")
     return redirect(url_for('auth.admin_login'))
+
+
+@auth_bp.route('/student/change-password', methods=['GET', 'POST'])
+@student_required
+def student_change_password():
+    if not session.get('student_id'):
+        flash("Student access required.", "warning")
+        return redirect(url_for('auth.student_login'))
+
+    error = None
+    if request.method == 'POST':
+        old_password = request.form.get('old_password', '')
+        new_password = request.form.get('new_password', '')
+        confirm_password = request.form.get('confirm_password', '')
+
+        user = query_db(
+            "SELECT id, password FROM users WHERE id = ? AND role = 'student'",
+            (session['student_id'],),
+            one=True
+        )
+        if not user:
+            flash("Your account could not be found.", "danger")
+            return redirect(url_for('auth.student_logout'))
+        if not old_password:
+            error = "Please enter your current password."
+        elif not check_password_hash(user['password'], old_password):
+            error = "The current password is incorrect."
+        elif len(new_password) < 6:
+            error = "New password must be at least 6 characters long."
+        elif new_password != confirm_password:
+            error = "New passwords do not match."
+        elif check_password_hash(user['password'], new_password):
+            error = "The new password must be different from the current password."
+        else:
+            execute_db(
+                "UPDATE users SET password = ? WHERE id = ?",
+                (generate_password_hash(new_password), user['id'])
+            )
+            flash("Your password has been changed successfully.", "success")
+            return redirect(url_for('student.index'))
+
+    return render_template(
+        'auth/change_password.html',
+        role='student',
+        error=error
+    )
+
+
+@auth_bp.route('/admin/change-password', methods=['GET', 'POST'])
+@admin_required
+def admin_change_password():
+    error = None
+    if request.method == 'POST':
+        old_password = request.form.get('old_password', '')
+        new_password = request.form.get('new_password', '')
+        confirm_password = request.form.get('confirm_password', '')
+
+        user = query_db(
+            "SELECT id, password FROM users WHERE id = ? AND role = 'admin'",
+            (session['admin_id'],),
+            one=True
+        )
+        if not user:
+            flash("Your admin account could not be found.", "danger")
+            return redirect(url_for('auth.admin_logout'))
+        if not old_password:
+            error = "Please enter your current password."
+        elif not check_password_hash(user['password'], old_password):
+            error = "The current password is incorrect."
+        elif len(new_password) < 6:
+            error = "New password must be at least 6 characters long."
+        elif new_password != confirm_password:
+            error = "New passwords do not match."
+        elif check_password_hash(user['password'], new_password):
+            error = "The new password must be different from the current password."
+        else:
+            execute_db(
+                "UPDATE users SET password = ? WHERE id = ?",
+                (generate_password_hash(new_password), user['id'])
+            )
+            flash("The admin password has been changed successfully.", "success")
+            return redirect(url_for('admin.dashboard'))
+
+    return render_template(
+        'auth/change_password.html',
+        role='admin',
+        error=error
+    )

@@ -11,6 +11,17 @@ IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION
 
 class Config:
     SECRET_KEY = os.environ.get("SECRET_KEY", "techeasy-engineering-maths-super-secret-key-2026")
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = os.environ.get("SESSION_COOKIE_SECURE", "false").lower().strip() in ("true", "1", "yes")
+
+    # Optional SMTP settings for password-reset email delivery
+    SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+    SMTP_PORT = int(os.environ.get("SMTP_PORT", 587))
+    SMTP_USER = os.environ.get("SMTP_USER", "").strip()
+    SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+    SMTP_FROM = os.environ.get("SMTP_FROM", "").strip()
+    SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").lower().strip() in ("true", "1", "yes")
     
     # On Vercel, default to 'mysql' to connect to cloud database and avoid read-only SQLite errors
     default_db_type = "mysql" if IS_VERCEL else "sqlite"

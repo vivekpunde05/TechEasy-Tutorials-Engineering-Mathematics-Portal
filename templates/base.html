@@ -89,12 +89,14 @@
                             </span>
                         </div>
                     </div>
+                    <a href="{{ url_for('auth.student_change_password') }}" class="btn btn-secondary btn-sm">Change Password</a>
                     <a href="{{ url_for('auth.student_logout') }}" class="btn btn-secondary btn-sm">Logout</a>
                 {% elif session.get('admin_id') %}
                     <div class="user-badge" style="border-color:var(--primary);">
                         <div class="user-avatar" style="background:var(--accent);">A</div>
                         <span>{{ session.get('admin_name', 'Admin') }} (Super Admin)</span>
                     </div>
+                    <a href="{{ url_for('auth.admin_change_password') }}" class="btn btn-secondary btn-sm">Change Password</a>
                     <a href="{{ url_for('auth.admin_logout') }}" class="btn btn-secondary btn-sm">Admin Logout</a>
                 {% else %}
                     <a href="{{ url_for('auth.student_login') }}" class="btn btn-secondary btn-sm">Login</a>
